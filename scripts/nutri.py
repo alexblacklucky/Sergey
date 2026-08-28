@@ -8,6 +8,10 @@
     day [--date ...]            сводка за день
     week [--days 7]             сводка за неделю
     top [--days 30]             что Сергей ест чаще всего
+    старт                       начать сессию: брифинг и обновление ЯДРО.md
+    стоп                        закрыть сессию: что записали и итог дня
+    ядро                        пересобрать ЯДРО.md
+    вопросы                     что ещё не выяснено у Сергея
     swap продукт                чем заменить
     меры продукт                какие домашние меры знает скрипт
     products [подстрока]        поиск в базе продуктов
@@ -38,6 +42,11 @@ def load(name):
         return {}
     with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
+
+
+def save(name, data):
+    with open(os.path.join(DATA, name), "w", encoding="utf-8") as f:
+        yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
 
 
 def products():
@@ -599,6 +608,316 @@ def cmd_products(args):
     return 0
 
 
+
+# --- сессии, ядро проекта -----------------------------------------------------
+
+CORE = os.path.join(ROOT, "ЯДРО.md")
+
+
+def now():
+    return dt.datetime.now().isoformat(timespec="minutes")
+
+
+def log_dates():
+    """Все дни дневника, по возрастанию."""
+    if not os.path.isdir(LOGDIR):
+        return []
+    out = []
+    for f in sorted(os.listdir(LOGDIR)):
+        if f.endswith(".yml") and re.match(r"^\d{4}-\d{2}-\d{2}\.yml$", f):
+            out.append(f[:-4])
+    return out
+
+
+def count_prefs():
+    pref = load("preferences.yml")
+    return sum(len(pref.get(k) or []) for k in
+               ("люблю", "нормально", "не_ем", "аллергия", "замены", "надоело"))
+
+
+def snapshot():
+    """Что сейчас лежит в базах — чтобы понять, чем сессия их пополнила."""
+    dates = log_dates()
+    meals = 0
+    for d in dates:
+        day = load_day(d) or {}
+        for meal in day.get("приёмы") or []:
+            meals += len(meal.get("еда") or [])
+    return {
+        "продуктов": len(products()),
+        "блюд": len(load("блюда.yml").get("блюда", {}) or {}),
+        "дней_в_дневнике": len(dates),
+        "записей_еды": meals,
+        "предпочтений": count_prefs(),
+    }
+
+
+def snapshot_diff(before, after):
+    return {k: after[k] - before.get(k, 0) for k in after if after[k] != before.get(k, 0)}
+
+
+def sessions():
+    return load("сессии.yml") or {"сессии": []}
+
+
+def open_questions():
+    q = load("вопросы.yml") or {"вопросы": []}
+    return [x for x in q["вопросы"] if x.get("статус") != "закрыт"], q
+
+
+def day_summary(date):
+    """Строка «съедено / осталось» за день или None, если день пустой."""
+    day = load_day(date)
+    if day is None:
+        return None
+    _, total, _ = sum_day(day, catalog())
+    return total
+
+
+def build_core():
+    """Собирает ЯДРО.md — краткое состояние проекта на сейчас."""
+    prof = load("profile.yml")
+    a = prof.get("антропометрия") or {}
+    goal = prof.get("цель") or {}
+    mode = prof.get("режим") or {}
+    health = prof.get("здоровье") or {}
+    pref = load("preferences.yml")
+    n, why = norms()
+    dates = log_dates()
+    snap = snapshot()
+    q_open, _ = open_questions()
+    sess = sessions()["сессии"]
+
+    age = a.get("возраст")
+    years = "лет"
+    if isinstance(age, int) and age % 100 not in range(11, 15):
+        years = {1: "год", 2: "года", 3: "года", 4: "года"}.get(age % 10, "лет")
+
+    L = ["# Ядро проекта «Питание Сергея»", "",
+         f"Файл собирается автоматически: `nutri.py старт`, `стоп` и `ядро`.",
+         f"Обновлено: {now()}.", "",
+         "## Кто", "",
+         f"- Сергей, {a.get('пол', '?')}, {age or '?'} {years}, "
+         f"рост {a.get('рост_см', '?')} см",
+         f"- Вес {a.get('вес_кг', '?')} кг → цель {a.get('вес_цель_кг', '?')} кг, "
+         f"{goal.get('направление', '?')}, темп {goal.get('темп_кг_в_неделю', '?')} кг/нед",
+         f"- Режим: {', '.join(mode.get('время_приёмов') or []) or 'не задан'}"
+         f"{', перекусы бывают' if mode.get('перекусы') else ''}", ""]
+
+    L += ["## Жёсткие ограничения", ""]
+    if health.get("аллергии"):
+        L.append("- **Аллергия:** " + ", ".join(str(x) for x in health["аллергии"]))
+    for dg in health.get("диагнозы") or []:
+        L.append(f"- {dg}")
+    limit = (prof.get("нормы") or {}).get("быстрые_углеводы_г_макс")
+    if limit:
+        L.append(f"- Быстрые углеводы (ГИ ≥ 70): не больше {limit} г в день")
+    L.append("")
+
+    L += ["## Нормы на день", ""]
+    if n:
+        L += [f"- {n['калории']} ккал ({why})",
+              f"- белок {n['белок_г']} г, жиры {n['жиры_г']} г, углеводы {n['углеводы_г']} г",
+              f"- клетчатка {n['клетчатка_г']} г, вода {n['вода_мл']} мл"]
+    else:
+        L.append(f"- не посчитаны: {why}")
+    L.append("")
+
+    L += ["## Что Сергей ест", "",
+          "Любит: " + ", ".join(
+              str(x.get("продукт") or x.get("блюдо")) for x in (pref.get("люблю") or [])) or "—",
+          "", "Не ест: " + ", ".join(
+              str(x.get("продукт") or x.get("категория")) for x in (pref.get("не_ем") or [])) or "—",
+          ""]
+
+    L += ["## Дневник", "",
+          f"- дней записано: {snap['дней_в_дневнике']}, позиций еды: {snap['записей_еды']}",
+          f"- в базе: продуктов {snap['продуктов']}, блюд {snap['блюд']}, "
+          f"записей о вкусах {snap['предпочтений']}", ""]
+    for d in dates[-3:][::-1]:
+        t = day_summary(d)
+        if t:
+            L.append(f"- **{d}**: {t['ккал']:.0f} ккал, Б {t['б']:.0f}, Ж {t['ж']:.0f}, "
+                     f"У {t['у']:.0f}, быстрых углеводов {t.get('быстрые_у', 0):.0f} г")
+    if not dates:
+        L.append("- пусто, учёт ещё не начат")
+    L.append("")
+
+    L += ["## Открытые вопросы", ""]
+    L += [f"- [{x['id']}] {x['текст']}" for x in q_open] or ["- нет"]
+    L.append("")
+
+    L += ["## Последние сессии", ""]
+    for x in sess[-5:][::-1]:
+        end = x.get("конец") or "не закрыта"
+        added = x.get("добавлено") or {}
+        added_txt = ", ".join(f"{k} +{v}" for k, v in added.items()) or "без изменений в базах"
+        L.append(f"- №{x['номер']} {x['начало']} → {end}: {added_txt}"
+                 + (f". Итог: {x['итог']}" if x.get("итог") else ""))
+    if not sess:
+        L.append("- ещё не было")
+    L.append("")
+
+    return "\n".join(L)
+
+
+def write_core():
+    text = build_core()
+    with open(CORE, "w", encoding="utf-8") as f:
+        f.write(text)
+    return text
+
+
+def print_briefing():
+    n, why = norms()
+    prof = load("profile.yml")
+    health = prof.get("здоровье") or {}
+    print("Сергей, вот что происходит в проекте.\n")
+    if n:
+        print(f"  Норма на день: {n['калории']} ккал | Б {n['белок_г']} | Ж {n['жиры_г']} | "
+              f"У {n['углеводы_г']} | клетчатка {n['клетчатка_г']}")
+    else:
+        print(f"  Нормы не посчитаны: {why}")
+    if health.get("аллергии"):
+        print(f"  Аллергия: {', '.join(str(x) for x in health['аллергии'])}")
+
+    t = day_summary(today())
+    if t:
+        print(f"\n  Сегодня съедено: {fmt_totals(t)}")
+        if n:
+            print(f"  Осталось: {n['калории'] - t['ккал']:.0f} ккал, "
+                  f"белка {n['белок_г'] - t['б']:.0f} г")
+    else:
+        print("\n  Сегодня записей ещё нет.")
+
+    dates = [d for d in log_dates() if d < today()]
+    if dates:
+        prev = day_summary(dates[-1])
+        if prev:
+            print(f"  Прошлый день ({dates[-1]}): {fmt_totals(prev)}")
+
+    db = catalog()
+    totals, count = {m: 0.0 for m in MACROS}, 0
+    for _, day in each_day(7):
+        _, tt, _ = sum_day(day, db)
+        count += 1
+        for m in MACROS:
+            totals[m] += tt[m]
+    if count > 1:
+        print(f"  Среднее за {count} дн.: "
+              f"{fmt_totals({m: totals[m] / count for m in MACROS})}")
+
+    q_open, _ = open_questions()
+    if q_open:
+        print("\n  Открытые вопросы:")
+        for x in q_open:
+            print(f"    [{x['id']}] {x['текст']}")
+
+
+def cmd_start(args):
+    data = sessions()
+    if data["сессии"] and not data["сессии"][-1].get("конец"):
+        last = data["сессии"][-1]
+        print(f"! Сессия №{last['номер']} от {last['начало']} осталась незакрытой — "
+              f"закрываю её сейчас.\n")
+        last["конец"] = now()
+        last["добавлено"] = snapshot_diff(last.get("снимок") or {}, snapshot())
+    номер = len(data["сессии"]) + 1
+    data["сессии"].append({
+        "номер": номер,
+        "начало": now(),
+        "конец": None,
+        "снимок": snapshot(),
+        "заметка": args.note,
+    })
+    save("сессии.yml", data)
+    write_core()
+    print(f"Сессия №{номер} открыта, {now()}.\n")
+    print_briefing()
+    print(f"\n  Состояние записано в {os.path.relpath(CORE, ROOT)} — "
+          f"с него начинается любая следующая сессия.")
+    return 0
+
+
+def cmd_stop(args):
+    data = sessions()
+    if not data["сессии"] or data["сессии"][-1].get("конец"):
+        print("Сергей, открытой сессии нет — сначала `nutri.py старт`.")
+        return 1
+    s = data["сессии"][-1]
+    s["конец"] = now()
+    s["добавлено"] = snapshot_diff(s.get("снимок") or {}, snapshot())
+    if args.result:
+        s["итог"] = args.result
+    t = day_summary(today())
+    if t:
+        s["итог_дня"] = {
+            "ккал": t["ккал"], "б": t["б"], "ж": t["ж"], "у": t["у"],
+            "быстрые_у": t.get("быстрые_у", 0), "гн": round(t.get("гн", 0)),
+        }
+    save("сессии.yml", data)
+    write_core()
+
+    print(f"Сессия №{s['номер']} закрыта: {s['начало']} → {s['конец']}.\n")
+    added = s["добавлено"]
+    if added:
+        print("  Записано в базы за сессию:")
+        for k, v in added.items():
+            print(f"    {k}: +{v}")
+    else:
+        print("  Базы не менялись.")
+    if t:
+        print(f"\n  Итог дня: {fmt_totals(t)}")
+        n, _ = norms()
+        if n:
+            print(f"  Осталось до нормы: {n['калории'] - t['ккал']:.0f} ккал, "
+                  f"белка {n['белок_г'] - t['б']:.0f} г")
+    q_open, _ = open_questions()
+    if q_open:
+        print(f"\n  Осталось выяснить ({len(q_open)}):")
+        for x in q_open:
+            print(f"    [{x['id']}] {x['текст']}")
+    print(f"\n  {os.path.relpath(CORE, ROOT)} обновлён.")
+    return 0
+
+
+def cmd_core(_args):
+    write_core()
+    print(f"Ядро пересобрано: {os.path.relpath(CORE, ROOT)}\n")
+    print(build_core())
+    return 0
+
+
+def cmd_questions(args):
+    q = load("вопросы.yml") or {"вопросы": []}
+    if args.add:
+        new_id = max([x["id"] for x in q["вопросы"]] or [0]) + 1
+        q["вопросы"].append({"id": new_id, "текст": args.add, "статус": "открыт",
+                             "создан": today()})
+        save("вопросы.yml", q)
+        write_core()
+        print(f"Вопрос [{new_id}] записан.")
+    if args.close:
+        for x in q["вопросы"]:
+            if x["id"] == args.close:
+                x["статус"] = "закрыт"
+                x["закрыт"] = today()
+                if args.answer:
+                    x["ответ"] = args.answer
+                save("вопросы.yml", q)
+                write_core()
+                print(f"Вопрос [{args.close}] закрыт.")
+                break
+        else:
+            print(f"Вопроса [{args.close}] нет.")
+            return 1
+    q_open = [x for x in q["вопросы"] if x.get("статус") != "закрыт"]
+    print("Открытые вопросы:" if q_open else "Открытых вопросов нет.")
+    for x in q_open:
+        print(f"  [{x['id']}] {x['текст']}")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Трекер питания Сергея")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -631,6 +950,22 @@ def main(argv=None):
     mm = sub.add_parser("меры")
     mm.add_argument("product")
     mm.set_defaults(func=cmd_measures)
+
+    st = sub.add_parser("старт", aliases=["start"])
+    st.add_argument("--note", "-n", help="с чем сели работать")
+    st.set_defaults(func=cmd_start)
+
+    sp = sub.add_parser("стоп", aliases=["stop"])
+    sp.add_argument("--result", "-r", help="итог сессии одной строкой")
+    sp.set_defaults(func=cmd_stop)
+
+    sub.add_parser("ядро", aliases=["core"]).set_defaults(func=cmd_core)
+
+    qq = sub.add_parser("вопросы", aliases=["questions"])
+    qq.add_argument("--add", "-a", help="добавить открытый вопрос")
+    qq.add_argument("--close", "-c", type=int, help="закрыть вопрос по номеру")
+    qq.add_argument("--answer", help="ответ, с которым закрываем вопрос")
+    qq.set_defaults(func=cmd_questions)
 
     p = sub.add_parser("products")
     p.add_argument("query", nargs="?")
