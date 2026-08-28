@@ -3,13 +3,18 @@
 
 Команды:
     norms                       нормы КБЖУ (из профиля или расчёт)
-    add "овсянка 60, яйцо 2шт"  запись еды в дневник
+    add "тарелка гречки, 2 яйца"  запись еды в дневник
         [--meal завтрак] [--date 2026-08-28] [--time 08:30]
     day [--date ...]            сводка за день
     week [--days 7]             сводка за неделю
     top [--days 30]             что Сергей ест чаще всего
     swap продукт                чем заменить
+    меры продукт                какие домашние меры знает скрипт
     products [подстрока]        поиск в базе продуктов
+
+Количество можно писать как удобно: «гречка 80», «тарелка гречки»,
+«2 куска хлеба», «ложка масла», «яйцо 2шт», «200мл молока».
+Без числа считается одна штука или одна порция.
 """
 import argparse
 import datetime as dt
@@ -55,28 +60,62 @@ def today():
     return dt.date.today().isoformat()
 
 
-# --- продукты ---------------------------------------------------------------
+# --- поиск продукта ---------------------------------------------------------
+
+def norm_text(s):
+    return " ".join(str(s).lower().replace("ё", "е").split())
+
+
+def stem(word):
+    """Основа слова без окончания: «гречки» и «гречка» дают одно и то же."""
+    w = norm_text(word).strip(".,")
+    return w[:-1] if len(w) >= 4 else w
+
+
+def name_tokens(s):
+    return [stem(t) for t in re.findall(r"[а-яa-z0-9%.]+", norm_text(s)) if t.strip(".")]
+
+
+def match_tokens(query, cand):
+    """Доля слов запроса, нашедших пару среди слов кандидата."""
+    if not query:
+        return 0.0
+    hit = sum(1 for q in query if any(c.startswith(q) or q.startswith(c) for c in cand))
+    return hit / len(query)
+
 
 def find_product(name, db):
-    """Ищем продукт по ключу, синониму или похожему названию."""
-    q = name.strip().lower()
-    if q in db:
-        return q, db[q]
+    """Ищем продукт по ключу, синониму или словоформе («оливкового масла»)."""
+    q = norm_text(name)
+    if not q:
+        return None, None
     for key, p in db.items():
-        syn = [s.lower() for s in (p.get("синонимы") or [])]
-        if q in syn:
+        names = [norm_text(key)] + [norm_text(s) for s in (p.get("синонимы") or [])]
+        if q in names:
             return key, p
-    for key in db:
-        if q in key.lower():
-            return key, db[key]
-    close = difflib.get_close_matches(q, list(db), n=1, cutoff=0.75)
+    qt = name_tokens(q)
+    best, best_score = None, None
+    for key, p in db.items():
+        for cand in [key] + list(p.get("синонимы") or []):
+            ct = name_tokens(cand)
+            cov = match_tokens(qt, ct)
+            if cov < 1.0:
+                continue
+            score = (cov, -abs(len(ct) - len(qt)), -len(cand))
+            if best_score is None or score > best_score:
+                best, best_score = (key, p), score
+    if best:
+        return best
+    close = difflib.get_close_matches(q, [norm_text(k) for k in db], n=1, cutoff=0.8)
     if close:
-        return close[0], db[close[0]]
+        for key, p in db.items():
+            if norm_text(key) == close[0]:
+                return key, p
     return None, None
 
 
 def item_macros(item, db):
-    """КБЖУ одной позиции дневника. Возвращает (граммы, {макрос: значение})."""
+    """КБЖУ одной позиции дневника. Возвращает (ключ, (граммы, макросы), ошибка)."""
     name = item.get("продукт", "")
     key, p = find_product(name, db)
     if p is None:
@@ -99,8 +138,7 @@ def item_macros(item, db):
 
 def sum_day(day, db):
     total = {m: 0.0 for m in MACROS}
-    rows = []
-    unknown = []
+    rows, unknown = [], []
     for meal in day.get("приёмы", []) or []:
         for item in meal.get("еда", []) or []:
             key, res, miss = item_macros(item, db)
@@ -108,7 +146,7 @@ def sum_day(day, db):
                 unknown.append(miss)
                 continue
             grams, vals = res
-            rows.append((meal.get("приём", "—"), key, grams, vals))
+            rows.append((meal.get("приём", "—"), key, grams, vals, item.get("как")))
             for m in MACROS:
                 total[m] += vals[m]
     return rows, {m: round(v, 1) for m, v in total.items()}, unknown
@@ -125,68 +163,166 @@ def norms():
     a = prof.get("антропометрия") or {}
     act = prof.get("активность") or {}
     goal = prof.get("цель") or {}
-    need = [a.get("пол"), a.get("возраст"), a.get("рост_см"), a.get("вес_кг"),
-            act.get("коэффициент")]
-    if any(v is None for v in need):
+    if any(v is None for v in [a.get("пол"), a.get("возраст"), a.get("рост_см"),
+                               a.get("вес_кг"), act.get("коэффициент")]):
         return None, ("не хватает данных в profile.yml: "
                       "пол, возраст, рост, вес, коэффициент активности")
 
     w, h, age = float(a["вес_кг"]), float(a["рост_см"]), float(a["возраст"])
-    bmr = 10 * w + 6.25 * h - 5 * age + (5 if str(a["пол"]).lower().startswith("м") else -161)
+    bmr = 10 * w + 6.25 * h - 5 * age + (5 if norm_text(a["пол"]).startswith("м") else -161)
     tdee = bmr * float(act["коэффициент"])
 
-    rate = goal.get("темп_кг_в_неделю") or 0
-    direction = (goal.get("направление") or "поддержание").lower()
-    delta = float(rate) * 7700 / 7
-    if direction.startswith("похуд"):
-        kcal = tdee - delta
-    elif direction.startswith("набор"):
-        kcal = tdee + delta
-    else:
-        kcal = tdee
+    direction = norm_text(goal.get("направление") or "поддержание")
+    delta = float(goal.get("темп_кг_в_неделю") or 0) * 7700 / 7
+    kcal = tdee - delta if direction.startswith("похуд") else (
+        tdee + delta if direction.startswith("набор") else tdee)
+    floor = bmr * 1.05
+    warn = None
+    if kcal < floor:
+        warn = (f"дефицит слишком крутой: {kcal:.0f} ккал ниже базового обмена "
+                f"({bmr:.0f}), поднял до {floor:.0f}")
+        kcal = floor
 
     prot = round(w * float(n.get("белок_г_на_кг") or 1.8))
     fat = round(w * float(n.get("жиры_г_на_кг") or 0.9))
-    carbs = round((kcal - prot * 4 - fat * 9) / 4)
     out = {
         "калории": round(kcal),
         "белок_г": prot,
         "жиры_г": fat,
-        "углеводы_г": carbs,
+        "углеводы_г": round((kcal - prot * 4 - fat * 9) / 4),
         "клетчатка_г": n.get("клетчатка_г") or 30,
         "вода_мл": n.get("вода_мл") or round(w * 30),
         "_bmr": round(bmr),
         "_tdee": round(tdee),
+        "_warn": warn,
     }
     return out, f"расчёт: BMR {out['_bmr']} × активность = TDEE {out['_tdee']} ккал"
 
 
+# --- домашние меры ----------------------------------------------------------
+
+UNIT_ALIASES = {
+    "": "г", "г": "г", "гр": "г", "g": "г", "грамм": "г", "грамма": "г",
+    "граммов": "г", "грам": "г",
+    "шт": "шт", "шт.": "шт", "штук": "шт", "штука": "шт", "штуки": "шт",
+    "штучка": "шт", "штучки": "шт",
+    "мл": "мл", "ml": "мл", "миллилитров": "мл",
+    "ст.л.": "столовая ложка", "ст.л": "столовая ложка", "стл": "столовая ложка",
+    "ст ложка": "столовая ложка", "ложка": "столовая ложка",
+    "ложки": "столовая ложка", "ложек": "столовая ложка",
+    "ч.л.": "чайная ложка", "ч.л": "чайная ложка", "чл": "чайная ложка",
+    "ч ложка": "чайная ложка",
+}
+
+
+def known_measures(key, product):
+    """Меры, доступные продукту: общие → по группе → по продукту."""
+    m = load("порции.yml")
+    out = dict(m.get("общие") or {})
+    out.update((m.get("по_группе") or {}).get(product.get("группа", ""), {}) or {})
+    out.update((m.get("по_продукту") or {}).get(key, {}) or {})
+    return out
+
+
+def normalize_unit(raw, key, product):
+    """Приводим написанное Сергеем к единице: г / шт / мл / домашняя мера."""
+    u = norm_text(raw)
+    if u in UNIT_ALIASES:
+        return UNIT_ALIASES[u]
+    avail = {norm_text(k): k for k in known_measures(key, product)}
+    if u in avail:
+        return avail[u]
+    for full, original in avail.items():           # «тарелки», «куска», «дольки»
+        if u.startswith(full[:max(4, len(full) - 2)]):
+            return original
+    close = difflib.get_close_matches(u, list(avail), n=1, cutoff=0.7)
+    return avail[close[0]] if close else None
+
+
+def to_item(key, product, qty, unit):
+    """Позиция дневника: всегда в граммах, с пометкой «как» для наглядности."""
+    if unit in ("шт", "мл", "г"):
+        return {"продукт": key, unit: qty}
+    per = known_measures(key, product).get(unit)
+    if per is None:
+        return None
+    return {"продукт": key, "г": round(qty * float(per), 1), "как": f"{qty:g} {unit}"}
+
+
 # --- разбор строки еды ------------------------------------------------------
 
-QTY = re.compile(r"^(.*?)[\s]*(\d+[.,]?\d*)\s*(г|гр|g|шт|штук[иа]?|мл|ml)?$", re.I)
+NUM = re.compile(r"^(\d+(?:[.,]\d+)?)\s*([а-яa-z.]*)$", re.I)
+
+
+def take_qty(words):
+    """Вынимаем количество: «200мл», «2», «1.5». Токен с % — это не количество."""
+    for i, w in enumerate(words):
+        if "%" in w:
+            continue
+        m = NUM.match(norm_text(w))
+        if m:
+            qty = float(m.group(1).replace(",", "."))
+            return qty, m.group(2), words[:i] + words[i + 1:]
+    return None, "", words
+
+
+def parse_chunk(chunk, db):
+    """«2 куска хлеба ржаного» → (ключ, продукт, количество, единица)."""
+    words = chunk.split()
+    qty, glued_unit, rest = take_qty(words)
+    explicit_qty = qty is not None
+    qty = 1.0 if qty is None else qty
+
+    best, bad_unit = None, None
+    for a in range(len(rest)):
+        for b in range(len(rest), a, -1):
+            key, p = find_product(" ".join(rest[a:b]), db)
+            if p is None:
+                continue
+            leftover = " ".join(rest[:a] + rest[b:]).strip()
+            raw_unit = glued_unit or leftover
+            unit = normalize_unit(raw_unit, key, p) if raw_unit else None
+            if raw_unit and unit is None:
+                bad_unit = (key, p, raw_unit)
+                continue
+            if unit is None:                      # единицу не писали
+                if explicit_qty and p.get("шт_г") and qty <= 5:
+                    unit = "шт"                   # «2 сосиски» — это штуки
+                elif explicit_qty:
+                    unit = "г"                    # «гречка 80» — это граммы
+                elif p.get("шт_г"):
+                    unit = "шт"                   # «банан» — одна штука
+                elif "порция" in known_measures(key, p):
+                    unit = "порция"
+                else:
+                    unit = "г"
+                    qty = 100.0
+            score = (b - a, bool(raw_unit))
+            if best is None or score > best[0]:
+                best = (score, key, p, qty, unit)
+    if best is None:
+        if bad_unit:
+            key, p, raw_unit = bad_unit
+            avail = ", ".join(sorted(known_measures(key, p)))
+            return None, (f"не знаю меру «{raw_unit}» для «{key}» — "
+                          f"добавь её в data/порции.yml. Сейчас есть: {avail}")
+        return None, f"нет в базе: «{chunk}» — добавь продукт в data/products.yml"
+    _, key, p, qty, unit = best
+    item = to_item(key, p, qty, unit)
+    if item is None:
+        avail = ", ".join(sorted(known_measures(key, p)))
+        return None, f"не знаю меру «{unit}» для «{key}». Есть: {avail}"
+    return item, None
 
 
 def parse_items(text, db):
     items, problems = [], []
-    for chunk in re.split(r"[,;]|\s+и\s+", text):
-        chunk = chunk.strip()
+    for chunk in re.split(r"[,;+]|\s+и\s+", text):
+        chunk = chunk.strip(" .")
         if not chunk:
             continue
-        m = QTY.match(chunk)
-        if not m:
-            problems.append(f"не понял количество: «{chunk}»")
-            continue
-        name, qty, unit = m.group(1).strip(), float(m.group(2).replace(",", ".")), (m.group(3) or "г").lower()
-        key, p = find_product(name, db)
-        if p is None:
-            problems.append(f"нет в базе: «{name}» — добавь в data/products.yml")
-            continue
-        if unit.startswith("шт"):
-            items.append({"продукт": key, "шт": qty})
-        elif unit in ("мл", "ml"):
-            items.append({"продукт": key, "мл": qty})
-        else:
-            items.append({"продукт": key, "г": qty})
+        item, problem = parse_chunk(chunk, db)
+        (problems if problem else items).append(problem or item)
     return items, problems
 
 
@@ -209,6 +345,8 @@ def cmd_norms(_args):
     print(f"  углеводы:  {n['углеводы_г']} г")
     print(f"  клетчатка: {n['клетчатка_г']} г")
     print(f"  вода:      {n['вода_мл']} мл")
+    if n.get("_warn"):
+        print(f"  ! {n['_warn']}")
     return 0
 
 
@@ -249,11 +387,12 @@ def cmd_day(args):
     rows, total, unknown = sum_day(day, db)
     print(f"День {date}")
     cur = None
-    for meal, key, grams, vals in rows:
+    for meal, key, grams, vals, how in rows:
         if meal != cur:
             print(f"  {meal}:")
             cur = meal
-        print(f"    {key:<28} {grams:>6.0f} г  {vals['ккал']:>6.0f} ккал  "
+        name = f"{key} ({how})" if how else key
+        print(f"    {name:<34} {grams:>6.0f} г  {vals['ккал']:>6.0f} ккал  "
               f"Б {vals['б']:>5.1f}  Ж {vals['ж']:>5.1f}  У {vals['у']:>5.1f}")
     for u in unknown:
         print(f"  ! нет в базе: {u}")
@@ -262,14 +401,9 @@ def cmd_day(args):
         print(f"  вода: {day['вода_мл']} мл")
     n, _ = norms()
     if n:
-        left = {
-            "ккал": n["калории"] - total["ккал"],
-            "б": n["белок_г"] - total["б"],
-            "ж": n["жиры_г"] - total["ж"],
-            "у": n["углеводы_г"] - total["у"],
-        }
-        print(f"  ОСТАЛОСЬ до нормы: {left['ккал']:.0f} ккал | Б {left['б']:.1f} | "
-              f"Ж {left['ж']:.1f} | У {left['у']:.1f}")
+        print(f"  ОСТАЛОСЬ до нормы: {n['калории'] - total['ккал']:.0f} ккал | "
+              f"Б {n['белок_г'] - total['б']:.1f} | Ж {n['жиры_г'] - total['ж']:.1f} | "
+              f"У {n['углеводы_г'] - total['у']:.1f}")
     return 0
 
 
@@ -294,8 +428,7 @@ def cmd_week(args):
     if not count:
         print(f"Сергей, за последние {args.days} дн. записей нет.")
         return 1
-    avg = {m: totals[m] / count for m in MACROS}
-    print(f"\nСреднее за {count} дн.: {fmt_totals(avg)}")
+    print(f"\nСреднее за {count} дн.: {fmt_totals({m: totals[m] / count for m in MACROS})}")
     n, _ = norms()
     if n:
         print(f"Норма:               {n['калории']} ккал | Б {n['белок_г']} | "
@@ -336,7 +469,7 @@ def cmd_swap(args):
     print(f"{key}: {p['ккал']} ккал | Б {p['б']} | Ж {p['ж']} | У {p['у']} (на 100 г)")
     alts = list(p.get("аналоги") or [])
     for rule in prefs.get("замены") or []:
-        if str(rule.get("вместо", "")).lower() == key:
+        if norm_text(rule.get("вместо", "")) == norm_text(key):
             alts += [a for a in (rule.get("на") or []) if a not in alts]
     if not alts:
         print("  аналоги не заданы — добавь их в products.yml или preferences.yml")
@@ -345,21 +478,36 @@ def cmd_swap(args):
     for a in alts:
         ak, ap = find_product(a, db)
         if ap:
-            d = ap["ккал"] - p["ккал"]
-            print(f"    {ak:<26} {ap['ккал']:>4} ккал ({d:+.0f}) | Б {ap['б']} | Ж {ap['ж']} | У {ap['у']}")
+            print(f"    {ak:<26} {ap['ккал']:>4} ккал ({ap['ккал'] - p['ккал']:+.0f}) | "
+                  f"Б {ap['б']} | Ж {ap['ж']} | У {ap['у']}")
         else:
             print(f"    {a} (нет в базе)")
     return 0
 
 
+def cmd_measures(args):
+    db = products()
+    key, p = find_product(args.product, db)
+    if not p:
+        print(f"Сергей, «{args.product}» нет в базе.")
+        return 1
+    print(f"Меры для «{key}» (сколько граммов в одной):")
+    for name, g in sorted(known_measures(key, p).items()):
+        print(f"  {name:<18} {float(g):>6.1f} г  ≈ {float(p['ккал']) * float(g) / 100:>5.0f} ккал")
+    if p.get("шт_г"):
+        print(f"  {'шт':<18} {float(p['шт_г']):>6.1f} г")
+    return 0
+
+
 def cmd_products(args):
     db = products()
-    q = (args.query or "").lower()
+    q = norm_text(args.query or "")
     for key, p in sorted(db.items()):
-        hay = key + " " + " ".join(p.get("синонимы") or [])
-        if q and q not in hay.lower():
+        hay = norm_text(key + " " + " ".join(p.get("синонимы") or []))
+        if q and q not in hay:
             continue
-        print(f"{key:<28} {p['ккал']:>4} ккал  Б {p['б']:>5}  Ж {p['ж']:>5}  У {p['у']:>5}  [{p.get('группа','-')}]")
+        print(f"{key:<28} {p['ккал']:>4} ккал  Б {p['б']:>5}  Ж {p['ж']:>5}  "
+              f"У {p['у']:>5}  [{p.get('группа', '-')}]")
     return 0
 
 
@@ -391,6 +539,10 @@ def main(argv=None):
     s = sub.add_parser("swap")
     s.add_argument("product")
     s.set_defaults(func=cmd_swap)
+
+    mm = sub.add_parser("меры")
+    mm.add_argument("product")
+    mm.set_defaults(func=cmd_measures)
 
     p = sub.add_parser("products")
     p.add_argument("query", nargs="?")
