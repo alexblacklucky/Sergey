@@ -190,7 +190,8 @@ def item_macros(item, db):
 
 def sum_day(day, db):
     total = {m: 0.0 for m in MACROS}
-    total["быстрые_у"] = 0.0
+    total["быстрые_у"] = 0.0      # углеводы из продуктов с ГИ >= 70
+    total["гн"] = 0.0             # гликемическая нагрузка: ГИ × углеводы / 100
     rows, unknown = [], []
     for meal in day.get("приёмы", []) or []:
         for item in meal.get("еда", []) or []:
@@ -203,8 +204,10 @@ def sum_day(day, db):
             for m in MACROS:
                 total[m] += vals[m]
             gi = db[key].get("ги")
-            if gi is not None and float(gi) >= 70:
-                total["быстрые_у"] += vals["у"]
+            if gi is not None:
+                total["гн"] += float(gi) * vals["у"] / 100
+                if float(gi) >= 70:
+                    total["быстрые_у"] += vals["у"]
     return rows, {m: round(v, 1) for m, v in total.items()}, unknown
 
 
@@ -470,6 +473,9 @@ def cmd_day(args):
         tail = f" (потолок {limit} г)" if limit else ""
         mark = " — превышение" if limit and fast > float(limit) else ""
         print(f"  быстрые углеводы (ГИ ≥ 70): {fast:.0f} г{tail}{mark}")
+    gl = total.get("гн", 0)
+    level = "низкая" if gl < 80 else ("средняя" if gl <= 120 else "высокая")
+    print(f"  гликемическая нагрузка за день: {gl:.0f} ({level})")
     if day.get("вода_мл"):
         print(f"  вода: {day['вода_мл']} мл")
     n, _ = norms()
@@ -491,7 +497,7 @@ def each_day(days):
 
 def cmd_week(args):
     db = catalog()
-    keys = MACROS + ["быстрые_у"]
+    keys = MACROS + ["быстрые_у", "гн"]
     totals, count = {m: 0.0 for m in keys}, 0
     for d, day in each_day(args.days):
         _, t, _ = sum_day(day, db)
@@ -504,6 +510,7 @@ def cmd_week(args):
         return 1
     print(f"\nСреднее за {count} дн.: {fmt_totals({m: totals[m] / count for m in MACROS})}")
     print(f"Быстрые углеводы:    {totals['быстрые_у'] / count:.0f} г в день")
+    print(f"Гликемическая нагрузка: {totals['гн'] / count:.0f} в день (норма: до 80 низкая, выше 120 высокая)")
     n, _ = norms()
     if n:
         print(f"Норма:               {n['калории']} ккал | Б {n['белок_г']} | "
