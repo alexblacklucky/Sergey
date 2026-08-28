@@ -44,6 +44,50 @@ def products():
     return load("products.yml").get("продукты", {}) or {}
 
 
+def dishes(base=None):
+    """Блюда из data/блюда.yml, пересчитанные в КБЖУ на 100 г готового."""
+    base = products() if base is None else base
+    out = {}
+    for name, d in (load("блюда.yml").get("блюда", {}) or {}).items():
+        total = {m: 0.0 for m in MACROS}
+        gi_num = gi_den = 0.0
+        raw = 0.0
+        for ing in d.get("состав") or []:
+            key, res, miss = item_macros(ing, base)
+            if miss:
+                continue
+            grams, vals = res
+            raw += grams
+            for m in MACROS:
+                total[m] += vals[m]
+            gi = base[key].get("ги")
+            if gi is not None and vals["у"] > 0:
+                gi_num += float(gi) * vals["у"]
+                gi_den += vals["у"]
+        yield_g = float(d.get("выход_г") or raw or 100)
+        k = 100.0 / yield_g
+        portion = float(d.get("порция_г") or 250)
+        item = {m: round(total[m] * k, 1) for m in MACROS}
+        item["группа"] = "блюда"
+        item["меры"] = dict(d.get("меры") or {"порция": portion, "тарелка": portion})
+        item["выход_г"] = yield_g
+        item["заметка"] = d.get("заметка")
+        if gi_den:
+            item["ги"] = round(gi_num / gi_den)
+        for field in ("синонимы", "аналоги"):
+            if d.get(field):
+                item[field] = d[field]
+        out[name] = item
+    return out
+
+
+def catalog():
+    """Всё, что Сергей может съесть: продукты + готовые блюда."""
+    base = products()
+    base.update(dishes(base))
+    return base
+
+
 def log_path(date):
     return os.path.join(LOGDIR, f"{date}.yml")
 
@@ -67,8 +111,10 @@ def norm_text(s):
 
 
 def stem(word):
-    """Основа слова без окончания: «гречки» и «гречка» дают одно и то же."""
+    """Основа слова без окончания: «гречневой» и «гречневая» дают одно и то же."""
     w = norm_text(word).strip(".,")
+    if len(w) >= 7:
+        return w[:-2]
     return w[:-1] if len(w) >= 4 else w
 
 
@@ -84,34 +130,40 @@ def match_tokens(query, cand):
     return hit / len(query)
 
 
-def find_product(name, db):
-    """Ищем продукт по ключу, синониму или словоформе («оливкового масла»)."""
+def find_matches(name, db):
+    """Все продукты, одинаково хорошо подходящие под название."""
     q = norm_text(name)
     if not q:
-        return None, None
+        return []
     for key, p in db.items():
         names = [norm_text(key)] + [norm_text(s) for s in (p.get("синонимы") or [])]
         if q in names:
-            return key, p
+            return [key]
     qt = name_tokens(q)
-    best, best_score = None, None
+    best_score, hits = None, []
     for key, p in db.items():
         for cand in [key] + list(p.get("синонимы") or []):
             ct = name_tokens(cand)
-            cov = match_tokens(qt, ct)
-            if cov < 1.0:
+            if match_tokens(qt, ct) < 1.0:
                 continue
-            score = (cov, -abs(len(ct) - len(qt)), -len(cand))
+            score = -abs(len(ct) - len(qt))
             if best_score is None or score > best_score:
-                best, best_score = (key, p), score
-    if best:
-        return best
-    close = difflib.get_close_matches(q, [norm_text(k) for k in db], n=1, cutoff=0.8)
-    if close:
-        for key, p in db.items():
-            if norm_text(key) == close[0]:
-                return key, p
-    return None, None
+                best_score, hits = score, [key]
+            elif score == best_score and key not in hits:
+                hits.append(key)
+    if hits:
+        return hits
+    # опечатки: похожее название, но только если совпадает начало слова —
+    # иначе «картошка» уезжает в «окрошку»
+    same_start = [norm_text(k) for k in db if norm_text(k)[:2] == q[:2]]
+    close = difflib.get_close_matches(q, same_start, n=1, cutoff=0.8)
+    return [k for k in db if norm_text(k) in close]
+
+
+def find_product(name, db):
+    """Ищем продукт по ключу, синониму или словоформе («оливкового масла»)."""
+    hits = find_matches(name, db)
+    return (hits[0], db[hits[0]]) if hits else (None, None)
 
 
 def item_macros(item, db):
@@ -138,6 +190,7 @@ def item_macros(item, db):
 
 def sum_day(day, db):
     total = {m: 0.0 for m in MACROS}
+    total["быстрые_у"] = 0.0
     rows, unknown = [], []
     for meal in day.get("приёмы", []) or []:
         for item in meal.get("еда", []) or []:
@@ -149,6 +202,9 @@ def sum_day(day, db):
             rows.append((meal.get("приём", "—"), key, grams, vals, item.get("как")))
             for m in MACROS:
                 total[m] += vals[m]
+            gi = db[key].get("ги")
+            if gi is not None and float(gi) >= 70:
+                total["быстрые_у"] += vals["у"]
     return rows, {m: round(v, 1) for m, v in total.items()}, unknown
 
 
@@ -183,15 +239,20 @@ def norms():
                 f"({bmr:.0f}), поднял до {floor:.0f}")
         kcal = floor
 
-    prot = round(w * float(n.get("белок_г_на_кг") or 1.8))
-    fat = round(w * float(n.get("жиры_г_на_кг") or 0.9))
+    # белок и жиры считаем на целевой вес, если так задано в профиле:
+    # на 117 кг вышло бы 210 г белка, а это лишнее
+    mw = w
+    if str(n.get("вес_для_макросов", "")).startswith("целев") and a.get("вес_цель_кг"):
+        mw = min(w, float(a["вес_цель_кг"]))
+    prot = round(mw * float(n.get("белок_г_на_кг") or 1.8))
+    fat = round(mw * float(n.get("жиры_г_на_кг") or 0.9))
     out = {
         "калории": round(kcal),
         "белок_г": prot,
         "жиры_г": fat,
         "углеводы_г": round((kcal - prot * 4 - fat * 9) / 4),
         "клетчатка_г": n.get("клетчатка_г") or 30,
-        "вода_мл": n.get("вода_мл") or round(w * 30),
+        "вода_мл": n.get("вода_мл") or round(mw * 33),
         "_bmr": round(bmr),
         "_tdee": round(tdee),
         "_warn": warn,
@@ -217,10 +278,13 @@ UNIT_ALIASES = {
 
 def known_measures(key, product):
     """Меры, доступные продукту: общие → по группе → по продукту."""
+    if product.get("группа") == "блюда":
+        return dict(product.get("меры") or {})   # у блюда свои тарелка и половник
     m = load("порции.yml")
     out = dict(m.get("общие") or {})
     out.update((m.get("по_группе") or {}).get(product.get("группа", ""), {}) or {})
     out.update((m.get("по_продукту") or {}).get(key, {}) or {})
+    out.update(product.get("меры") or {})       # у блюда меры описаны в рецепте
     return out
 
 
@@ -299,7 +363,7 @@ def parse_chunk(chunk, db):
                     qty = 100.0
             score = (b - a, bool(raw_unit))
             if best is None or score > best[0]:
-                best = (score, key, p, qty, unit)
+                best = (score, key, p, qty, unit, " ".join(rest[a:b]))
     if best is None:
         if bad_unit:
             key, p, raw_unit = bad_unit
@@ -307,7 +371,10 @@ def parse_chunk(chunk, db):
             return None, (f"не знаю меру «{raw_unit}» для «{key}» — "
                           f"добавь её в data/порции.yml. Сейчас есть: {avail}")
         return None, f"нет в базе: «{chunk}» — добавь продукт в data/products.yml"
-    _, key, p, qty, unit = best
+    _, key, p, qty, unit, span = best
+    hits = find_matches(span, db)
+    if len(hits) > 1:
+        return None, f"«{span}» — это что именно: {', '.join(hits)}?"
     item = to_item(key, p, qty, unit)
     if item is None:
         avail = ", ".join(sorted(known_measures(key, p)))
@@ -351,7 +418,7 @@ def cmd_norms(_args):
 
 
 def cmd_add(args):
-    db = products()
+    db = catalog()
     items, problems = parse_items(args.text, db)
     for p in problems:
         print("!", p)
@@ -383,7 +450,7 @@ def cmd_day(args):
     if day is None:
         print(f"Сергей, за {date} записей нет.")
         return 1
-    db = products()
+    db = catalog()
     rows, total, unknown = sum_day(day, db)
     print(f"День {date}")
     cur = None
@@ -397,6 +464,12 @@ def cmd_day(args):
     for u in unknown:
         print(f"  ! нет в базе: {u}")
     print(f"  ИТОГО: {fmt_totals(total)}")
+    limit = ((load("profile.yml").get("нормы") or {}).get("быстрые_углеводы_г_макс"))
+    fast = total.get("быстрые_у", 0)
+    if fast or limit:
+        tail = f" (потолок {limit} г)" if limit else ""
+        mark = " — превышение" if limit and fast > float(limit) else ""
+        print(f"  быстрые углеводы (ГИ ≥ 70): {fast:.0f} г{tail}{mark}")
     if day.get("вода_мл"):
         print(f"  вода: {day['вода_мл']} мл")
     n, _ = norms()
@@ -417,18 +490,20 @@ def each_day(days):
 
 
 def cmd_week(args):
-    db = products()
-    totals, count = {m: 0.0 for m in MACROS}, 0
+    db = catalog()
+    keys = MACROS + ["быстрые_у"]
+    totals, count = {m: 0.0 for m in keys}, 0
     for d, day in each_day(args.days):
         _, t, _ = sum_day(day, db)
         count += 1
-        for m in MACROS:
-            totals[m] += t[m]
+        for m in keys:
+            totals[m] += t.get(m, 0.0)
         print(f"{d}  {fmt_totals(t)}")
     if not count:
         print(f"Сергей, за последние {args.days} дн. записей нет.")
         return 1
     print(f"\nСреднее за {count} дн.: {fmt_totals({m: totals[m] / count for m in MACROS})}")
+    print(f"Быстрые углеводы:    {totals['быстрые_у'] / count:.0f} г в день")
     n, _ = norms()
     if n:
         print(f"Норма:               {n['калории']} ккал | Б {n['белок_г']} | "
@@ -437,7 +512,7 @@ def cmd_week(args):
 
 
 def cmd_top(args):
-    db = products()
+    db = catalog()
     freq, grams = {}, {}
     for _, day in each_day(args.days):
         seen = set()
@@ -460,13 +535,15 @@ def cmd_top(args):
 
 
 def cmd_swap(args):
-    db = products()
+    db = catalog()
     key, p = find_product(args.product, db)
     if not p:
         print(f"Сергей, «{args.product}» нет в базе.")
         return 1
     prefs = load("preferences.yml")
-    print(f"{key}: {p['ккал']} ккал | Б {p['б']} | Ж {p['ж']} | У {p['у']} (на 100 г)")
+    gi = p.get("ги")
+    print(f"{key}: {p['ккал']} ккал | Б {p['б']} | Ж {p['ж']} | У {p['у']}"
+          f"{' | ГИ ' + str(gi) if gi is not None else ''} (на 100 г)")
     alts = list(p.get("аналоги") or [])
     for rule in prefs.get("замены") or []:
         if norm_text(rule.get("вместо", "")) == norm_text(key):
@@ -474,19 +551,23 @@ def cmd_swap(args):
     if not alts:
         print("  аналоги не заданы — добавь их в products.yml или preferences.yml")
         return 0
-    print("  Аналоги:")
+    print("  Аналоги (ГИ важен: у Сергея скачет сахар):")
+    rows = []
     for a in alts:
         ak, ap = find_product(a, db)
         if ap:
-            print(f"    {ak:<26} {ap['ккал']:>4} ккал ({ap['ккал'] - p['ккал']:+.0f}) | "
-                  f"Б {ap['б']} | Ж {ap['ж']} | У {ap['у']}")
+            rows.append((ap.get("ги") if ap.get("ги") is not None else 999, ak, ap))
         else:
             print(f"    {a} (нет в базе)")
+    for gi, ak, ap in sorted(rows):
+        gi_txt = f"ГИ {gi}" if gi != 999 else "ГИ —"
+        print(f"    {ak:<26} {float(ap['ккал']):>5.0f} ккал ({float(ap['ккал']) - float(p['ккал']):+.0f}) | "
+              f"Б {ap['б']} | Ж {ap['ж']} | У {ap['у']} | {gi_txt}")
     return 0
 
 
 def cmd_measures(args):
-    db = products()
+    db = catalog()
     key, p = find_product(args.product, db)
     if not p:
         print(f"Сергей, «{args.product}» нет в базе.")
@@ -500,7 +581,7 @@ def cmd_measures(args):
 
 
 def cmd_products(args):
-    db = products()
+    db = catalog()
     q = norm_text(args.query or "")
     for key, p in sorted(db.items()):
         hay = norm_text(key + " " + " ".join(p.get("синонимы") or []))
