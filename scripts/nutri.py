@@ -162,8 +162,11 @@ def find_matches(name, db):
                 hits.append(key)
     if hits:
         return hits
-    # опечатки: похожее название, но только если совпадает начало слова —
-    # иначе «картошка» уезжает в «окрошку»
+    # Опечатки ловим только в однословных запросах и только при совпадении
+    # начала слова: иначе «картошка» уезжает в «окрошку», а «холодец говяжий
+    # кубик» целиком принимается за продукт, и мера теряется.
+    if len(qt) != 1:
+        return []
     same_start = [norm_text(k) for k in db if norm_text(k)[:2] == q[:2]]
     close = difflib.get_close_matches(q, same_start, n=1, cutoff=0.8)
     return [k for k in db if norm_text(k) in close]
