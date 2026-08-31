@@ -119,24 +119,43 @@ def norm_text(s):
     return " ".join(str(s).lower().replace("ё", "е").split())
 
 
+# Русские окончания, от длинных к коротким. Отрезаем именно их, а не
+# фиксированное число букв: иначе «масло» и «маслины» дают одну основу.
+ENDINGS = ("ами", "ями", "ого", "его", "ому", "ему", "ыми", "ими",
+           "ах", "ях", "ов", "ев", "ой", "ей", "ом", "ем", "ые", "ие",
+           "ую", "юю", "ий", "ый", "ая", "яя", "ое", "ее", "ии", "ья", "ью",
+           "а", "я", "ы", "и", "у", "ю", "е", "о", "ь", "й")
+
+
 def stem(word):
     """Основа слова без окончания: «гречневой» и «гречневая» дают одно и то же."""
     w = norm_text(word).strip(".,")
-    if len(w) >= 7:
-        return w[:-2]
-    return w[:-1] if len(w) >= 4 else w
+    for end in ENDINGS:
+        if w.endswith(end) and len(w) - len(end) >= 3:
+            return w[:-len(end)]
+    return w
 
 
 def name_tokens(s):
     return [stem(t) for t in re.findall(r"[а-яa-z0-9%.]+", norm_text(s)) if t.strip(".")]
 
 
+def same_word(a, b):
+    """Одно ли это слово в разных формах.
+
+    «масло» и «масла» — да. «масло» и «маслины», «оливкового» и «оливки» — нет:
+    у них общее начало, но основы разной длины, а это уже разные продукты.
+    """
+    if a == b:
+        return True
+    return len(os.path.commonprefix([a, b])) >= 4 and abs(len(a) - len(b)) <= 1
+
+
 def match_tokens(query, cand):
     """Доля слов запроса, нашедших пару среди слов кандидата."""
     if not query:
         return 0.0
-    hit = sum(1 for q in query if any(c.startswith(q) or q.startswith(c) for c in cand))
-    return hit / len(query)
+    return sum(1 for q in query if any(same_word(q, c) for c in cand)) / len(query)
 
 
 def find_matches(name, db):
